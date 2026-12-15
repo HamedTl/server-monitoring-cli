@@ -1,0 +1,5 @@
+/sentinel
+/sentinel.exe
+/bin/
+/dist/
+*.out
