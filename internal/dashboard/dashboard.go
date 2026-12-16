@@ -1,11 +1,11 @@
 package dashboard
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"strings"
 	"time"
 
@@ -19,21 +19,15 @@ func Bar(percent float64, width int) string {
 		width = 1
 	}
 
-	if math.IsNaN(percent) ||
-		math.IsInf(percent, 0) {
+	if math.IsNaN(percent) || math.IsInf(percent, 0) {
 		percent = 0
 	}
 
-	percent = math.Max(
-		0,
-		math.Min(100, percent),
-	)
+	percent = math.Max(0, math.Min(100, percent))
 
-	filled := int(
-		math.Round(
-			percent * float64(width) / 100,
-		),
-	)
+	filled := int(math.Round(
+		percent * float64(width) / 100,
+	))
 
 	return "[" +
 		strings.Repeat("#", filled) +
@@ -42,8 +36,15 @@ func Bar(percent float64, width int) string {
 }
 
 func rate(n float64) string {
+	if n < 0 || math.IsNaN(n) || math.IsInf(n, 0) {
+		n = 0
+	}
+
 	units := []string{
-		"B/s", "KiB/s", "MiB/s", "GiB/s",
+		"B/s",
+		"KiB/s",
+		"MiB/s",
+		"GiB/s",
 	}
 
 	i := 0
@@ -53,11 +54,7 @@ func rate(n float64) string {
 		i++
 	}
 
-	return fmt.Sprintf(
-		"%.1f %s",
-		n,
-		units[i],
-	)
+	return fmt.Sprintf("%.1f %s", n, units[i])
 }
 
 func Render(s model.Snapshot) string {
@@ -104,16 +101,10 @@ func Render(s model.Snapshot) string {
 		s.Disk.Path,
 	)
 
-	fmt.Fprintln(
-		&b,
-		"\nNETWORK (receive / transmit)",
-	)
+	fmt.Fprintln(&b, "\nNETWORK (receive / transmit)")
 
 	if len(s.Network) == 0 {
-		fmt.Fprintln(
-			&b,
-			"  No stable interfaces",
-		)
+		fmt.Fprintln(&b, "  No stable interfaces")
 	}
 
 	for i, n := range s.Network {
@@ -128,7 +119,7 @@ func Render(s model.Snapshot) string {
 
 		fmt.Fprintf(
 			&b,
-			"  %-12s  ↓ %-13s ↑ %s\n",
+			"  %-12s  RX %-13s TX %s\n",
 			n.Interface,
 			rate(n.RXBytesPerSecond),
 			rate(n.TXBytesPerSecond),
@@ -136,10 +127,7 @@ func Render(s model.Snapshot) string {
 	}
 
 	if len(s.Alerts) > 0 {
-		fmt.Fprintln(
-			&b,
-			"\nALERTS",
-		)
+		fmt.Fprintln(&b, "\nALERTS")
 
 		for _, a := range s.Alerts {
 			fmt.Fprintf(
@@ -163,9 +151,15 @@ func Run(
 	opts monitor.Options,
 	interval time.Duration,
 	thresholds alerts.Thresholds,
-	input io.Reader,
+	input *os.File,
 	output io.Writer,
 ) error {
+	if input == nil {
+		return fmt.Errorf(
+			"dashboard requires a readable input file",
+		)
+	}
+
 	if interval <= 0 {
 		return fmt.Errorf(
 			"dashboard interval must be positive",
@@ -176,25 +170,12 @@ func Run(
 		return err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
-	go func() {
-		scanner := bufio.NewScanner(input)
-
-		for scanner.Scan() {
-			key := strings.ToLower(
-				strings.TrimSpace(
-					scanner.Text(),
-				),
-			)
-
-			if key == "q" || key == "quit" {
-				cancel()
-				return
-			}
-		}
-	}()
 
 	if _, err := io.WriteString(
 		output,
@@ -208,37 +189,72 @@ func Run(
 		"\x1b[?25h\x1b[?1049l",
 	)
 
-	_, err := io.WriteString(
+	if _, err := io.WriteString(
 		output,
 		"\x1b[2J\x1b[H"+
 			"Waiting for first sample...\n"+
 			"Press q then Enter to quit.\n",
-	)
-	if err != nil {
+	); err != nil {
 		return err
 	}
 
-	return monitor.New().WatchWithOptions(
-		ctx,
-		opts,
-		interval,
-		func(s model.Snapshot) error {
-			found, err := alerts.Evaluate(
-				s,
-				thresholds,
-			)
-			if err != nil {
+	done := make(chan error, 1)
+
+	go func() {
+		done <- monitor.New().WatchWithOptions(
+			ctx,
+			opts,
+			interval,
+			func(s model.Snapshot) error {
+				found, err := alerts.Evaluate(
+					s,
+					thresholds,
+				)
+				if err != nil {
+					return err
+				}
+
+				s.Alerts = found
+
+				_, err = io.WriteString(
+					output,
+					"\x1b[2J\x1b[H"+Render(s),
+				)
+
 				return err
-			}
+			},
+		)
+	}()
 
-			s.Alerts = found
+	var pending []byte
 
-			_, err = io.WriteString(
-				output,
-				"\x1b[2J\x1b[H"+Render(s),
-			)
-
+	for {
+		select {
+		case err := <-done:
 			return err
-		},
-	)
+		default:
+		}
+
+		if ctx.Err() != nil {
+			cancel()
+			return <-done
+		}
+
+		quit, eof, err := readCommand(
+			input,
+			&pending,
+			150*time.Millisecond,
+		)
+
+		if err != nil {
+			cancel()
+			<-done
+			return err
+		}
+
+		if quit || eof {
+			cancel()
+			return <-done
+		}
+	}
 }
