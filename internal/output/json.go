@@ -7,6 +7,17 @@ import (
 	"github.com/HamedTl/server-monitoring-cli/internal/model"
 )
 
+func WriteValueJSON(
+	w io.Writer,
+	value any,
+) error {
+	encoder := json.NewEncoder(w)
+
+	encoder.SetIndent("", "  ")
+
+	return encoder.Encode(value)
+}
+
 func WriteJSON(
 	w io.Writer,
 	section string,
@@ -30,12 +41,12 @@ func WriteJSON(
 			UptimeSeconds: s.UptimeSeconds,
 			LoadAverage:   s.LoadAverage,
 		}
+
+	case "network":
+		value = s.Network
 	}
 
-	encoder := json.NewEncoder(w)
-	encoder.SetIndent("", "  ")
-
-	return encoder.Encode(value)
+	return WriteValueJSON(w, value)
 }
 
 func WriteJSONLine(
