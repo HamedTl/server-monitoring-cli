@@ -6,18 +6,21 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"github.com/HamedTl/server-monitoring-cli/internal/alerts"
 	"github.com/HamedTl/server-monitoring-cli/internal/collector"
+	"github.com/HamedTl/server-monitoring-cli/internal/dashboard"
 	"github.com/HamedTl/server-monitoring-cli/internal/health"
 	"github.com/HamedTl/server-monitoring-cli/internal/history"
 	"github.com/HamedTl/server-monitoring-cli/internal/model"
 	"github.com/HamedTl/server-monitoring-cli/internal/monitor"
+	"github.com/HamedTl/server-monitoring-cli/internal/notify"
 	"github.com/HamedTl/server-monitoring-cli/internal/output"
 )
 
-const version = "2.0.0"
+const version = "3.0.0"
 
 func printHelp(w io.Writer) {
 	fmt.Fprint(w, `Sentinel - Linux Server Monitoring CLI
@@ -34,7 +37,8 @@ Commands:
   network      Network interface RX/TX rates
   processes    List top processes by CPU or memory
   check        HTTP or TCP connectivity check
-  watch        Periodic snapshots, warnings and JSONL logging
+  watch        Periodic snapshots, warnings, JSONL and webhook alerts
+  dashboard    Live terminal dashboard (q then Enter to quit)
 
 Global commands:
   sentinel --help
@@ -48,6 +52,8 @@ Examples:
   sentinel check --url https://example.com --timeout 3s
   sentinel check --tcp localhost:5432
   sentinel watch --interval 5s --log metrics.jsonl
+  sentinel watch --cpu-warning 80 --webhook https://example.com/hook
+  sentinel dashboard --interval 2s
 
 Use sentinel <command> --help for its flags.
 `)
@@ -101,7 +107,8 @@ func Run(
 
 	case "status", "cpu", "memory",
 		"disk", "system", "network",
-		"processes", "check", "watch":
+		"processes", "check", "watch",
+		"dashboard":
 
 	default:
 		fmt.Fprintf(
@@ -126,26 +133,19 @@ func Run(
 		"print JSON",
 	)
 
-	var path *string
-	var iface *string
-	var sortBy *string
-	var url *string
-	var tcp *string
-	var logPath *string
+	var path, iface, sortBy, url, tcp *string
+	var logPath, webhookURL *string
 
-	var interval *time.Duration
-	var timeout *time.Duration
-
+	var interval, timeout *time.Duration
 	var limit *int
 
-	var cpuWarn *float64
-	var memoryWarn *float64
-	var diskWarn *float64
+	var cpuWarn, memoryWarn, diskWarn *float64
 
-	// Filesystem flags.
 	if command == "status" ||
 		command == "disk" ||
-		command == "watch" {
+		command == "watch" ||
+		command == "dashboard" {
+
 		path = fs.String(
 			"path",
 			"/",
@@ -153,10 +153,11 @@ func Run(
 		)
 	}
 
-	// Network flags.
 	if command == "status" ||
 		command == "network" ||
-		command == "watch" {
+		command == "watch" ||
+		command == "dashboard" {
+
 		iface = fs.String(
 			"interface",
 			"",
@@ -164,10 +165,11 @@ func Run(
 		)
 	}
 
-	// Sampling interval flags.
 	if command == "watch" ||
 		command == "network" ||
-		command == "processes" {
+		command == "processes" ||
+		command == "dashboard" {
+
 		interval = fs.Duration(
 			"interval",
 			2*time.Second,
@@ -175,9 +177,10 @@ func Run(
 		)
 	}
 
-	// Resource warning flags.
 	if command == "status" ||
-		command == "watch" {
+		command == "watch" ||
+		command == "dashboard" {
+
 		cpuWarn = fs.Float64(
 			"cpu-warning",
 			0,
@@ -197,16 +200,20 @@ func Run(
 		)
 	}
 
-	// Watch history log.
 	if command == "watch" {
 		logPath = fs.String(
 			"log",
 			"",
 			"append snapshots to JSONL file",
 		)
+
+		webhookURL = fs.String(
+			"webhook",
+			"",
+			"alert webhook URL (or SENTINEL_WEBHOOK_URL)",
+		)
 	}
 
-	// Process flags.
 	if command == "processes" {
 		sortBy = fs.String(
 			"sort",
@@ -221,7 +228,6 @@ func Run(
 		)
 	}
 
-	// Health check flags.
 	if command == "check" {
 		url = fs.String(
 			"url",
@@ -251,11 +257,18 @@ func Run(
 		fs.PrintDefaults()
 	}
 
-	// Parse command flags.
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+
+	if command == "dashboard" && *asJSON {
+		fmt.Fprintln(
+			stderr,
+			"--json is not supported by dashboard",
+		)
 		return 2
 	}
 
@@ -268,7 +281,6 @@ func Run(
 		return 2
 	}
 
-	// Validate sample interval.
 	if interval != nil && *interval <= 0 {
 		fmt.Fprintln(
 			stderr,
@@ -277,30 +289,28 @@ func Run(
 		return 2
 	}
 
-	// Validate process flags.
-	if command == "processes" {
-		if *limit < 1 ||
+	if command == "processes" &&
+		(*limit < 1 ||
 			*limit > 1000 ||
 			(*sortBy != "cpu" &&
-				*sortBy != "memory") {
-			fmt.Fprintln(
-				stderr,
-				"--sort must be cpu/memory and --limit must be 1..1000",
-			)
-			return 2
-		}
+				*sortBy != "memory")) {
+
+		fmt.Fprintln(
+			stderr,
+			"--sort must be cpu/memory and --limit must be 1..1000",
+		)
+		return 2
 	}
 
-	// Validate health check flags.
-	if command == "check" {
-		if *timeout <= 0 ||
-			(*url == "") == (*tcp == "") {
-			fmt.Fprintln(
-				stderr,
-				"specify exactly one of --url or --tcp and a positive --timeout",
-			)
-			return 2
-		}
+	if command == "check" &&
+		(*timeout <= 0 ||
+			(*url == "") == (*tcp == "")) {
+
+		fmt.Fprintln(
+			stderr,
+			"specify exactly one of --url or --tcp and a positive --timeout",
+		)
+		return 2
 	}
 
 	if command == "check" {
@@ -325,7 +335,6 @@ func Run(
 		}
 	}
 
-	// Configure warning thresholds.
 	thresholds := alerts.Thresholds{}
 
 	if cpuWarn != nil {
@@ -336,7 +345,10 @@ func Run(
 		}
 
 		if err := thresholds.Validate(); err != nil {
-			fmt.Fprintln(stderr, err)
+			fmt.Fprintln(
+				stderr,
+				err,
+			)
 			return 2
 		}
 	}
@@ -518,8 +530,46 @@ func Run(
 			return 1
 		}
 
+	case "dashboard":
+		err = dashboard.Run(
+			ctx,
+			monitor.Options{
+				Path:      *path,
+				Interface: *iface,
+			},
+			*interval,
+			thresholds,
+			os.Stdin,
+			stdout,
+		)
+
 	case "watch":
 		var logger *history.Writer
+		var hook *notify.Webhook
+
+		hookURL := *webhookURL
+
+		if hookURL == "" {
+			hookURL = os.Getenv(
+				"SENTINEL_WEBHOOK_URL",
+			)
+		}
+
+		if hookURL != "" {
+			hook, err = notify.NewWebhook(
+				hookURL,
+				5*time.Second,
+			)
+
+			if err != nil {
+				fmt.Fprintln(
+					stderr,
+					"invalid webhook configuration:",
+					err,
+				)
+				return 2
+			}
+		}
 
 		if *logPath != "" {
 			logger, err = history.Open(
@@ -540,6 +590,7 @@ func Run(
 				Interface: *iface,
 			},
 			*interval,
+
 			func(snapshot model.Snapshot) error {
 				var e error
 
@@ -552,11 +603,21 @@ func Run(
 					return e
 				}
 
+				// Persist snapshot history.
 				if logger != nil {
-					e = logger.Append(snapshot)
-
-					if e != nil {
+					if e = logger.Append(snapshot); e != nil {
 						return e
+					}
+				}
+
+				// Send newly triggered warnings.
+				if hook != nil {
+					if e = hook.Notify(ctx, snapshot); e != nil {
+						fmt.Fprintln(
+							stderr,
+							"webhook warning:",
+							e,
+						)
 					}
 				}
 
@@ -567,12 +628,10 @@ func Run(
 					)
 				}
 
-				_, e = fmt.Fprintln(
+				if _, e = fmt.Fprintln(
 					stdout,
 					"\n---",
-				)
-
-				if e != nil {
+				); e != nil {
 					return e
 				}
 
@@ -586,7 +645,6 @@ func Run(
 		)
 	}
 
-	// Normal cancellation is not a runtime failure.
 	if errors.Is(err, context.Canceled) &&
 		ctx.Err() != nil {
 		return 0

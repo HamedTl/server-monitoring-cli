@@ -1,0 +1,28 @@
+[Unit]
+Description=Sentinel Linux Server Monitoring
+Documentation=https://github.com/HamedTl/server-monitoring-cli
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+DynamicUser=yes
+
+StateDirectory=sentinel
+StateDirectoryMode=0750
+
+EnvironmentFile=-/etc/sentinel/sentinel.env
+
+ExecStart=/usr/local/bin/sentinel watch --interval 10s --path / --cpu-warning 85 --memory-warning 90 --disk-warning 90 --log /var/lib/sentinel/metrics.jsonl
+
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
