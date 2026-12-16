@@ -1,0 +1,11 @@
+.git
+.env
+
+*.jsonl
+
+sentinel
+sentinel-agent
+sentinel-server
+
+/bin
+/dist
