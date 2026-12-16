@@ -1,6 +1,12 @@
+.env
+.env.*
+!.env.example
+
 /sentinel
-/sentinel.exe
+/sentinel-agent
+/sentinel-server
+
 /bin/
 /dist/
-*.out
+
 *.jsonl
