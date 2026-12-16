@@ -12,6 +12,11 @@ import (
 
 type Monitor struct{}
 
+type Options struct {
+	Path      string
+	Interface string
+}
+
 func New() *Monitor {
 	return &Monitor{}
 }
@@ -20,10 +25,31 @@ func (m *Monitor) Collect(
 	ctx context.Context,
 	path string,
 ) (model.Snapshot, error) {
-	before, err := collector.ReadCPUSample()
+	return m.CollectWithOptions(
+		ctx,
+		Options{Path: path},
+	)
+}
+
+func (m *Monitor) CollectWithOptions(
+	ctx context.Context,
+	opts Options,
+) (model.Snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return model.Snapshot{}, err
+	}
+
+	beforeCPU, err := collector.ReadCPUSample()
 	if err != nil {
 		return model.Snapshot{}, err
 	}
+
+	beforeNet, err := collector.ReadNetworkCounters()
+	if err != nil {
+		return model.Snapshot{}, err
+	}
+
+	start := time.Now()
 
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
@@ -35,26 +61,54 @@ func (m *Monitor) Collect(
 	case <-timer.C:
 	}
 
-	after, err := collector.ReadCPUSample()
+	afterCPU, err := collector.ReadCPUSample()
 	if err != nil {
 		return model.Snapshot{}, err
 	}
 
-	return m.snapshotFromSamples(
-		ctx, path, before, after,
+	afterNet, err := collector.ReadNetworkCounters()
+	if err != nil {
+		return model.Snapshot{}, err
+	}
+
+	return m.snapshot(
+		ctx,
+		opts,
+		beforeCPU,
+		afterCPU,
+		beforeNet,
+		afterNet,
+		time.Since(start),
 	)
 }
 
-func (m *Monitor) snapshotFromSamples(
+func (m *Monitor) snapshot(
 	ctx context.Context,
-	path string,
-	before, after collector.CPUSample,
+	opts Options,
+	beforeCPU collector.CPUSample,
+	afterCPU collector.CPUSample,
+	beforeNet map[string]collector.NetworkCounters,
+	afterNet map[string]collector.NetworkCounters,
+	elapsed time.Duration,
 ) (model.Snapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return model.Snapshot{}, err
 	}
 
-	usage, err := collector.CPUUsage(before, after)
+	usage, err := collector.CPUUsage(
+		beforeCPU,
+		afterCPU,
+	)
+	if err != nil {
+		return model.Snapshot{}, err
+	}
+
+	network, err := collector.NetworkRates(
+		beforeNet,
+		afterNet,
+		elapsed,
+		opts.Interface,
+	)
 	if err != nil {
 		return model.Snapshot{}, err
 	}
@@ -69,7 +123,7 @@ func (m *Monitor) snapshotFromSamples(
 		return model.Snapshot{}, err
 	}
 
-	disk, err := collector.ReadDisk(path)
+	disk, err := collector.ReadDisk(opts.Path)
 	if err != nil {
 		return model.Snapshot{}, err
 	}
@@ -79,12 +133,15 @@ func (m *Monitor) snapshotFromSamples(
 		Hostname:      system.Hostname,
 		UptimeSeconds: system.UptimeSeconds,
 		LoadAverage:   system.LoadAverage,
+
 		CPU: model.CPUStats{
 			UsagePercent: usage,
 			LogicalCPUs:  runtime.NumCPU(),
 		},
-		Memory: memory,
-		Disk:   disk,
+
+		Memory:  memory,
+		Disk:    disk,
+		Network: network,
 	}, nil
 }
 
@@ -94,14 +151,41 @@ func (m *Monitor) Watch(
 	interval time.Duration,
 	emit func(model.Snapshot) error,
 ) error {
+	return m.WatchWithOptions(
+		ctx,
+		Options{Path: path},
+		interval,
+		emit,
+	)
+}
+
+func (m *Monitor) WatchWithOptions(
+	ctx context.Context,
+	opts Options,
+	interval time.Duration,
+	emit func(model.Snapshot) error,
+) error {
 	if interval <= 0 {
-		return fmt.Errorf("watch interval must be positive")
+		return fmt.Errorf(
+			"watch interval must be positive",
+		)
 	}
 
-	before, err := collector.ReadCPUSample()
+	if err := ctx.Err(); err != nil {
+		return nil
+	}
+
+	beforeCPU, err := collector.ReadCPUSample()
 	if err != nil {
 		return err
 	}
+
+	beforeNet, err := collector.ReadNetworkCounters()
+	if err != nil {
+		return err
+	}
+
+	start := time.Now()
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -112,13 +196,26 @@ func (m *Monitor) Watch(
 			return nil
 
 		case <-ticker.C:
-			after, err := collector.ReadCPUSample()
+			afterCPU, err := collector.ReadCPUSample()
 			if err != nil {
 				return err
 			}
 
-			snapshot, err := m.snapshotFromSamples(
-				ctx, path, before, after,
+			afterNet, err :=
+				collector.ReadNetworkCounters()
+
+			if err != nil {
+				return err
+			}
+
+			snapshot, err := m.snapshot(
+				ctx,
+				opts,
+				beforeCPU,
+				afterCPU,
+				beforeNet,
+				afterNet,
+				time.Since(start),
 			)
 
 			if err != nil {
@@ -128,7 +225,9 @@ func (m *Monitor) Watch(
 				return err
 			}
 
-			before = after
+			beforeCPU = afterCPU
+			beforeNet = afterNet
+			start = time.Now()
 
 			if err := emit(snapshot); err != nil {
 				return err
